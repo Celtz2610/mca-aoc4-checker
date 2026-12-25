@@ -225,27 +225,98 @@ def _normalize_name(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", (name or "").lower()).strip()
 
 
+def _dismiss_language_prompt(page: Page) -> bool:
+    """Auto-click 'English' if MCA shows its language selector splash page."""
+    try:
+        lang_btn = page.evaluate(
+            """() => {
+                const body = (document.body.innerText || '').toLowerCase();
+                const looksLikeLang = body.includes('select language') ||
+                    body.includes('choose your preferred language') ||
+                    (body.includes('english') && body.includes('हिन्दी'));
+                if (!looksLikeLang) return false;
+                const candidates = Array.from(document.querySelectorAll('button, a, div[role="button"], input[type="button"], span'));
+                for (const el of candidates) {
+                    const txt = (el.innerText || el.value || '').trim();
+                    if (txt.toLowerCase() === 'english' && el.offsetParent !== null) {
+                        el.click();
+                        return true;
+                    }
+                }
+                return false;
+            }"""
+        )
+        if lang_btn:
+            page.wait_for_timeout(1500)
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _is_on_login_page(page: Page) -> bool:
     url = (page.url or "").lower()
-    return "fologin" in url or "login.html" in url
+    if "fologin" in url or "login.html" in url:
+        return True
+    try:
+        return page.locator("input[type='password']").count() > 0
+    except Exception:
+        return False
+
+
+def _has_search_box(page: Page) -> bool:
+    try:
+        return page.locator("#masterdata-search-box").count() > 0 and page.locator("#masterdata-search-box").first.is_visible()
+    except Exception:
+        return False
+
+
+def _navigate_via_menu_to_annual_filing(page: Page) -> bool:
+    """Use MCA's own navigation menu instead of hard page.goto (avoids language splash)."""
+    try:
+        _dismiss_language_prompt(page)
+        # If mobile/hamburger menu button is visible, open it
+        for menu_sel in ("button:has-text('Open menu')", "[aria-label*='Open menu' i]", "button.navbar-toggler"):
+            loc = page.locator(menu_sel)
+            if loc.count() > 0 and loc.first.is_visible():
+                loc.first.click(timeout=3000)
+                page.wait_for_timeout(500)
+                break
+        # Click MCA Services -> FO Services -> Check Annual Filing Status V3
+        for label in ("MCA Services", "FO Services", "Check Annual Filing Status V3"):
+            item = page.get_by_text(label, exact=True)
+            if item.count() > 0 and item.first.is_visible():
+                item.first.click(timeout=4000)
+                page.wait_for_timeout(800)
+        page.wait_for_timeout(1000)
+        return _has_search_box(page)
+    except Exception:
+        return False
 
 
 def _ensure_on_search_page(page: Page) -> None:
     """Wait until the user is logged in and on Check Annual Filing Status V3."""
-    if _is_on_login_page(page) or page.locator("#masterdata-search-box").count() == 0:
+    _dismiss_language_prompt(page)
+
+    if not _has_search_box(page):
         print("\n" + "=" * 68)
-        print("  1. In the Chrome window, select English (if prompted).")
+        print("  1. In the Chrome window, make sure English is selected.")
         print("  2. Log in with your own MCA V3 ID & Password.")
         print("  3. Go to: MCA Services -> FO Services -> Check Annual Filing Status V3")
+        print("     (Keep that page open with the search box visible!)")
         print("=" * 68)
-        input("  Press ENTER here once the search box is visible in Chrome... ")
-
-    if page.locator("#masterdata-search-box").count() == 0:
-        page.goto(mca.MCA_ANNUAL_FILING_URL, wait_until="domcontentloaded", timeout=60000)
-        page.wait_for_timeout(1500)
-        if _is_on_login_page(page):
-            print("\n  Still on MCA login page — please log in inside Chrome first.")
-            input("  Press ENTER once logged in and on Check Annual Filing Status V3... ")
+        while True:
+            input("  Press ENTER here once the search box is visible in Chrome... ")
+            _dismiss_language_prompt(page)
+            if _has_search_box(page):
+                break
+            if _is_on_login_page(page):
+                print("  [!] Still on the login page — please finish logging in inside Chrome first.")
+                continue
+            print("  [!] Search box not detected yet — trying MCA menu...")
+            if _navigate_via_menu_to_annual_filing(page):
+                break
+            print("  [!] Please open 'MCA Services -> FO Services -> Check Annual Filing Status V3' in Chrome.")
 
     page.locator("#masterdata-search-box").first.wait_for(state="visible", timeout=60000)
 
@@ -406,18 +477,43 @@ def _click_match_cin_link(page: Page, target_cin: str) -> bool:
 
 
 def _click_back_to_search(page: Page) -> None:
-    """Click the Back button after capturing results, or reload the search page."""
+    """Click the Back button after capturing results so we stay inside the logged-in SPA
+    without triggering MCA's language splash redirect."""
+    if _has_search_box(page):
+        return
     try:
-        back_btn = page.get_by_role("button", name=re.compile(r"^back$", re.IGNORECASE))
-        if back_btn.count() > 0 and back_btn.first.is_visible():
-            back_btn.first.click(timeout=5000)
-            page.wait_for_timeout(800)
-            if page.locator("#masterdata-search-box").count() > 0:
-                return
+        # Scroll to bottom where MCA's Back button lives and click it
+        clicked = page.evaluate(
+            """() => {
+                const btns = Array.from(document.querySelectorAll('button, a, input[type="button"]'));
+                for (const el of btns) {
+                    const txt = (el.innerText || el.value || '').trim().toLowerCase();
+                    if (txt === 'back' && el.offsetParent !== null) {
+                        el.scrollIntoView({ block: 'center' });
+                        el.click();
+                        return true;
+                    }
+                }
+                return false;
+            }"""
+        )
+        if clicked:
+            for _ in range(16):
+                page.wait_for_timeout(500)
+                if _has_search_box(page):
+                    return
+                if _dismiss_language_prompt(page):
+                    break
     except Exception:
         pass
-    page.goto(mca.MCA_ANNUAL_FILING_URL, wait_until="domcontentloaded", timeout=30000)
-    page.wait_for_timeout(1200)
+
+    # Fallback: use MCA's own menu navigation rather than hard page.goto
+    if _navigate_via_menu_to_annual_filing(page):
+        return
+
+    # Last resort: ask user cleanly instead of bouncing them back to language splash
+    print("  [!] Please click 'Back' (or open 'Check Annual Filing Status V3') in Chrome.")
+    _ensure_on_search_page(page)
 
 
 # ---------------------------------------------------------------------------
@@ -500,14 +596,22 @@ def main() -> int:
     print(f"Target FY columns: {', '.join(target_fys)}")
     print("\nLaunching visible Chrome window...")
 
+    profile_dir = Path(__file__).resolve().parent / "browser_profile"
+    profile_dir.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=False, args=["--start-maximized"])
-        context = browser.new_context(no_viewport=True)
-        page = context.new_page()
+        # Persistent profile keeps English language choice & login cookies across runs
+        context = pw.chromium.launch_persistent_context(
+            user_data_dir=str(profile_dir),
+            headless=False,
+            no_viewport=True,
+            args=["--start-maximized"],
+        )
+        page = context.pages[0] if context.pages else context.new_page()
 
         try:
-            page.goto(mca.MCA_ANNUAL_FILING_URL, wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(1500)
+            page.goto("https://www.mca.gov.in", wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(2000)
+            _dismiss_language_prompt(page)
             _ensure_on_search_page(page)
 
             total = len(queue)
@@ -516,12 +620,13 @@ def main() -> int:
                 label = item["company_name"] or item["cin"]
                 print(f"\n[{idx}/{total}] Searching: {label} ({query})")
 
-                # Re-check session hasn't expired
+                # Re-check session / language prompt hasn't redirected
+                _dismiss_language_prompt(page)
                 if _is_on_login_page(page):
                     print("  Session expired — please log back in inside Chrome.")
                     _ensure_on_search_page(page)
 
-                if page.locator("#masterdata-search-box").count() == 0:
+                if not _has_search_box(page):
                     _click_back_to_search(page)
                     if _is_on_login_page(page):
                         _ensure_on_search_page(page)
@@ -664,7 +769,7 @@ def main() -> int:
             print(f"\nStopped by user. All completed companies are already saved in: {output_path}")
         finally:
             try:
-                browser.close()
+                context.close()
             except Exception:
                 pass
 

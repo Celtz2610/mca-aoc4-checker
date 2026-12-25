@@ -1,6 +1,7 @@
 .env
 .streamlit/secrets.toml
 cache/
+browser_profile/
 *.xlsx
 __pycache__/
 *.pyc
