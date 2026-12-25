@@ -1,12 +1,18 @@
-"""Streamlit web app for checking MCA Master Data & AOC-4 filing status
-via the licensed FileSure REST API.
+"""Streamlit web app for checking MCA Master Data & AOC-4 filing status.
+
+Two modes built in:
+  1. Free MCA V3 Guided Tracker (₹0 cost) — works side-by-side with your own
+     normal (non-CA) MCA login. Copy CIN -> complete CAPTCHA on MCA -> paste
+     the results table -> auto-parses AOC-4/MGT-7/7A status by FY -> downloads
+     a formatted Excel (.xlsx) workbook with Resume support.
+  2. Optional Licensed API Mode (FileSure) — paid pay-per-call automation for
+     very large bulk batches.
 
 Run locally:
     streamlit run streamlit_app.py
 
 Deploy on Streamlit Community Cloud:
-    Push this repo to GitHub -> share.streamlit.io -> pick streamlit_app.py
-    (Optional: add FILESURE_API_KEY in App Settings -> Secrets)
+    Push to GitHub -> share.streamlit.io -> pick streamlit_app.py
 """
 
 from __future__ import annotations
@@ -21,10 +27,22 @@ import pandas as pd
 import streamlit as st
 
 import fetch_aoc4_status as core
+import mca_parser as mca
 
+
+DEFAULT_TARGET_FYS = ["FY 2023-24", "FY 2024-25", "FY 2025-26"]
+FY_OPTIONS = [
+    "FY 2020-21",
+    "FY 2021-22",
+    "FY 2022-23",
+    "FY 2023-24",
+    "FY 2024-25",
+    "FY 2025-26",
+    "FY 2026-27",
+]
 
 st.set_page_config(
-    page_title="MCA AOC-4 Filing Status Checker",
+    page_title="MCA AOC-4 Filing Status Tracker",
     page_icon="📊",
     layout="wide",
 )
@@ -54,7 +72,7 @@ def _parse_pasted_cins(raw_text: str) -> tuple[list[str], list[dict[str, str]]]:
                 "Row": str(idx),
                 "Input Value": cleaned,
                 "Issue Type": "Duplicate",
-                "Details": "Skipped duplicate CIN to avoid double API billing.",
+                "Details": "Skipped duplicate CIN.",
             })
             continue
         if core.LLPIN_REGEX.match(cleaned):
@@ -71,7 +89,7 @@ def _parse_pasted_cins(raw_text: str) -> tuple[list[str], list[dict[str, str]]]:
                     "Row": str(idx),
                     "Input Value": cleaned,
                     "Issue Type": "Warning - Uncommon CIN",
-                    "Details": "Matches 21-char pattern with uncommon company type code; will still query API.",
+                    "Details": "Matches 21-char pattern with uncommon company type code; kept in queue.",
                 })
             else:
                 issues.append({
@@ -87,38 +105,30 @@ def _parse_pasted_cins(raw_text: str) -> tuple[list[str], list[dict[str, str]]]:
     return valid_cins, issues
 
 
-def _read_uploaded_file(uploaded_file) -> tuple[list[str], list[dict[str, str]], list[str]]:
+def _read_uploaded_cins(uploaded_file) -> tuple[list[str], list[dict[str, str]], list[str]]:
     suffix = Path(uploaded_file.name).suffix.lower()
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
         tmp.write(uploaded_file.getvalue())
         tmp_path = Path(tmp.name)
-
     try:
         headers: list[str] = []
         if suffix == ".csv":
-            df = pd.read_csv(tmp_path, nrows=0)
-            headers = [str(c) for c in df.columns]
+            headers = [str(c) for c in pd.read_csv(tmp_path, nrows=0).columns]
         elif suffix in {".xlsx", ".xlsm", ".xls"}:
-            df = pd.read_excel(tmp_path, nrows=0)
-            headers = [str(c) for c in df.columns]
-
+            headers = [str(c) for c in pd.read_excel(tmp_path, nrows=0).columns]
         cins, issues = core.read_cin_input(tmp_path)
         return cins, issues, headers
     except ValueError:
-        # Column couldn't be auto-detected; return headers so user can pick one
         if suffix == ".csv":
-            df = pd.read_csv(tmp_path, nrows=0)
+            headers = [str(c) for c in pd.read_csv(tmp_path, nrows=0).columns]
         else:
-            df = pd.read_excel(tmp_path, nrows=0)
-        return [], [], [str(c) for c in df.columns]
+            headers = [str(c) for c in pd.read_excel(tmp_path, nrows=0).columns]
+        return [], [], headers
     finally:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        tmp_path.unlink(missing_ok=True)
 
 
-def _read_uploaded_file_with_column(uploaded_file, column_name: str) -> tuple[list[str], list[dict[str, str]]]:
+def _read_uploaded_cins_col(uploaded_file, column_name: str) -> tuple[list[str], list[dict[str, str]]]:
     suffix = Path(uploaded_file.name).suffix.lower()
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
         tmp.write(uploaded_file.getvalue())
@@ -126,13 +136,10 @@ def _read_uploaded_file_with_column(uploaded_file, column_name: str) -> tuple[li
     try:
         return core.read_cin_input(tmp_path, cin_column=column_name)
     finally:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        tmp_path.unlink(missing_ok=True)
 
 
-def _build_excel_bytes(
+def _build_api_excel_bytes(
     summaries: list[dict[str, Any]],
     history: list[dict[str, Any]],
     issues: list[dict[str, str]],
@@ -144,29 +151,330 @@ def _build_excel_bytes(
         core.write_excel_report(out_path, summaries, history, issues, demo=demo)
         return out_path.read_bytes()
     finally:
-        try:
-            out_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        out_path.unlink(missing_ok=True)
 
 
-def main() -> None:
-    st.title("MCA AOC-4 Filing Status Checker")
-    st.caption(
-        "Fetch Company Master Data and full AOC-4 filing history from the MCA registry "
-        "via the licensed **FileSure REST API** and export a formatted Excel report."
+def _init_tracker_state() -> None:
+    st.session_state.setdefault("mca_queue", [])
+    st.session_state.setdefault("mca_summaries", [])
+    st.session_state.setdefault("mca_filings", [])
+    st.session_state.setdefault("mca_issues", [])
+    st.session_state.setdefault("mca_target_fys", list(DEFAULT_TARGET_FYS))
+
+
+def _save_company_entry(
+    cin: str,
+    company_name: str,
+    state: str,
+    mca_status: str,
+    filings: list[dict[str, str]],
+    target_fys: list[str],
+    record_status: str,
+    notes: str,
+) -> None:
+    # Remove any prior record for this CIN if user re-saved it
+    st.session_state["mca_summaries"] = [
+        r for r in st.session_state["mca_summaries"] if r.get("CIN") != cin
+    ]
+    st.session_state["mca_filings"] = [
+        r for r in st.session_state["mca_filings"] if r.get("CIN") != cin
+    ]
+
+    summary = mca.build_mca_summary_row(
+        cin=cin,
+        company_name=company_name,
+        state=state,
+        mca_status=mca_status,
+        filings=filings,
+        target_fys=target_fys,
+        record_status=record_status,
+        notes=notes,
+    )
+    st.session_state["mca_summaries"].append(summary)
+
+    for f in filings:
+        st.session_state["mca_filings"].append({
+            "CIN": cin,
+            "Company Name": company_name,
+            "Financial Year": f["Financial Year"],
+            "FY End / Event Date": f["FY End / Event Date"],
+            "Form": f["Form"],
+            "SRN": f["SRN"],
+        })
+
+    if cin in st.session_state["mca_queue"]:
+        st.session_state["mca_queue"].remove(cin)
+
+
+def render_free_mca_tracker() -> None:
+    _init_tracker_state()
+
+    st.success(
+        "**₹0 Cost Mode** — Works with your normal (non-CA) MCA V3 login. "
+        "No paid API key needed. Copy each CIN → solve the CAPTCHA on MCA → paste the results table here → download Excel!"
     )
 
     with st.sidebar:
-        st.header("Configuration")
+        st.subheader("Financial Years to Track")
+        selected_fys = st.multiselect(
+            "Show AOC-4 status columns for:",
+            options=FY_OPTIONS,
+            default=st.session_state["mca_target_fys"],
+        )
+        if selected_fys:
+            st.session_state["mca_target_fys"] = sorted(selected_fys)
+        st.divider()
+        st.link_button(
+            "Open MCA Check Annual Filing Status V3",
+            mca.MCA_ANNUAL_FILING_URL,
+            width="stretch",
+        )
+        st.caption(
+            "Log in once on mca.gov.in (40-min session). Searching a CIN has no CAPTCHA; "
+            "clicking the company row pops up the Enter Captcha box."
+        )
+        if st.button("Clear All Tracker Data", width="stretch"):
+            st.session_state["mca_queue"] = []
+            st.session_state["mca_summaries"] = []
+            st.session_state["mca_filings"] = []
+            st.session_state["mca_issues"] = []
+            st.rerun()
+
+    target_fys = st.session_state["mca_target_fys"]
+
+    # --- Step 1: Load CIN Queue (or Resume saved Excel) ---
+    with st.expander(
+        f"1. Load Your CIN List (or Resume Saved Excel) — {len(st.session_state['mca_queue'])} pending",
+        expanded=not st.session_state["mca_queue"] and not st.session_state["mca_summaries"],
+    ):
+        t_upload, t_paste, t_resume = st.tabs([
+            "Upload CSV / Excel",
+            "Paste CINs",
+            "Resume Previous Report (.xlsx)",
+        ])
+
+        with t_upload:
+            up = st.file_uploader(
+                "Upload a `.csv`, `.xlsx`, or `.xls` with your company CINs",
+                type=["csv", "xlsx", "xlsm", "xls"],
+                key="mca_cin_upload",
+            )
+            if up is not None:
+                cins, issues, headers = _read_uploaded_cins(up)
+                if not cins and not issues and headers:
+                    col = st.selectbox("Select CIN column", options=headers, key="mca_cin_col")
+                    if col:
+                        cins, issues = _read_uploaded_cins_col(up, col)
+                st.caption(f"Detected **{len(cins)}** unique valid CIN(s), **{len(issues)}** note(s).")
+                if st.button("Load Uploaded CINs into Queue", type="primary", disabled=not cins):
+                    done_set = {r.get("CIN") for r in st.session_state["mca_summaries"]}
+                    st.session_state["mca_queue"] = [c for c in cins if c not in done_set]
+                    st.session_state["mca_issues"] = issues
+                    st.rerun()
+
+        with t_paste:
+            pasted = st.text_area(
+                "Paste CINs (one per line or comma-separated)",
+                height=120,
+                placeholder="U17099GJ2023PTC146062\nL74110KA2013PLC096530",
+                key="mca_cin_paste",
+            )
+            if st.button("Load Pasted CINs into Queue", type="primary", disabled=not pasted.strip()):
+                cins, issues = _parse_pasted_cins(pasted)
+                done_set = {r.get("CIN") for r in st.session_state["mca_summaries"]}
+                st.session_state["mca_queue"] = [c for c in cins if c not in done_set]
+                st.session_state["mca_issues"] = issues
+                st.rerun()
+
+        with t_resume:
+            prev = st.file_uploader(
+                "Upload a report downloaded from this app to continue where you left off",
+                type=["xlsx"],
+                key="mca_resume_upload",
+            )
+            if prev is not None and st.button("Resume From Workbook", type="primary"):
+                sums, fils, f_years, pend = mca.load_resume_workbook(prev.getvalue())
+                st.session_state["mca_summaries"] = sums
+                st.session_state["mca_filings"] = fils
+                if f_years:
+                    st.session_state["mca_target_fys"] = sorted(f_years)
+                done_set = {r.get("CIN") for r in sums}
+                st.session_state["mca_queue"] = [c for c in pend if c not in done_set]
+                st.success(f"Restored {len(sums)} completed company record(s) and {len(pend)} pending CIN(s).")
+                st.rerun()
+
+    # --- Step 2: Guided Entry Card ---
+    queue: list[str] = st.session_state["mca_queue"]
+    completed_count = len(st.session_state["mca_summaries"])
+    total_count = completed_count + len(queue)
+
+    if total_count > 0:
+        pct = completed_count / total_count
+        st.progress(pct, text=f"Progress: {completed_count} of {total_count} companies checked ({len(queue)} remaining)")
+
+    st.subheader("2. Check Company & Paste MCA Table")
+
+    current_cin = queue[0] if queue else ""
+    if current_cin:
+        top_l, top_r = st.columns([3, 1])
+        with top_l:
+            st.markdown(f"**Next CIN in queue ({completed_count + 1}/{total_count})** — click the copy icon:")
+            st.code(current_cin, language=None)
+        with top_r:
+            st.write("")
+            st.link_button("Open MCA V3", mca.MCA_ANNUAL_FILING_URL, width="stretch")
+    else:
+        st.info("Queue is empty — you can still add a company manually below, or load a list in Step 1.")
+
+    with st.form("mca_entry_form", clear_on_submit=True):
+        c1, c2, c3, c4 = st.columns([2, 2, 1, 1])
+        cin_input = c1.text_input("CIN", value=current_cin, placeholder="U17099GJ2023PTC146062")
+        name_input = c2.text_input("Company Name (optional — auto-filled if copied)", placeholder="Auto-filled from paste")
+        state_input = c3.text_input("State (optional)", placeholder="e.g. Gujarat")
+        status_input = c4.selectbox("MCA Status", ["Active", "Active - Non-compliant", "Strike Off", "Under Liquidation", "Unknown"])
+
+        raw_table = st.text_area(
+            "Paste the results table from MCA V3 'Annual Filing Status' (Ctrl+A / select table → Ctrl+C → Ctrl+V)",
+            height=150,
+            placeholder=(
+                "AB7966086\tAOC-4\t31/03/2025\n"
+                "AC8600289\tAOC-4\t31/03/2026\n"
+                "AB9193443\tMGT-7A\t31/03/2025\n"
+                "N00946830\tAOC-4\t31/03/2024"
+            ),
+        )
+        notes_input = st.text_input("Notes (optional)", placeholder="e.g. Extended AGM, pending processing...")
+
+        b1, b2, b3 = st.columns(3)
+        save_btn = b1.form_submit_button("Parse & Save Filing Status", type="primary", width="stretch")
+        norec_btn = b2.form_submit_button("Mark: No Records / Not Filed", width="stretch")
+        skip_btn = b3.form_submit_button("Skip This CIN", width="stretch")
+
+    if save_btn or norec_btn or skip_btn:
+        clean_cin = re.sub(r"\s+", "", cin_input).upper()
+        if not clean_cin:
+            st.error("Please enter a CIN first.")
+        else:
+            parsed_name = name_input.strip() or mca.extract_company_name_from_paste(raw_table)
+            if skip_btn:
+                _save_company_entry(
+                    clean_cin, parsed_name, state_input.strip(), status_input,
+                    [], target_fys, record_status="Skipped", notes=notes_input.strip(),
+                )
+                st.warning(f"Skipped `{clean_cin}`.")
+                st.rerun()
+            elif norec_btn:
+                _save_company_entry(
+                    clean_cin, parsed_name, state_input.strip(), status_input,
+                    [], target_fys, record_status="No Records", notes=notes_input.strip(),
+                )
+                st.info(f"Marked `{clean_cin}` as No Records / Not Filed.")
+                st.rerun()
+            else:
+                parsed_rows = mca.parse_mca_filing_table(raw_table)
+                if not parsed_rows:
+                    st.error(
+                        "Couldn't detect any `(SRN, Form, DD/MM/YYYY)` rows in what you pasted. "
+                        "Make sure you copied the SRN, EformName, and Financial Year End Date columns "
+                        "— or click **Mark: No Records / Not Filed** if the company has no filings."
+                    )
+                else:
+                    _save_company_entry(
+                        clean_cin, parsed_name, state_input.strip(), status_input,
+                        parsed_rows, target_fys, record_status="Checked", notes=notes_input.strip(),
+                    )
+                    aoc4_cnt = sum(1 for r in parsed_rows if mca.AOC4_FORM_REGEX.match(r["Form"]))
+                    st.success(f"Saved `{clean_cin}`: **{len(parsed_rows)}** total filing(s), **{aoc4_cnt}** AOC-4 filing(s).")
+                    st.rerun()
+
+    # Quick Sample Demo button when empty
+    if not st.session_state["mca_summaries"]:
+        if st.button("Load 1 Sample Paste (Preview Only — Fake Data)"):
+            sample_paste = (
+                "Company/ LLP Name: SAMPLE PACKAGING PRIVATE LIMITED\n"
+                "XY1234567\tAOC-4\t31/03/2026\n"
+                "XY1234566\tAOC-4\t31/03/2025\n"
+                "XY1234565\tMGT-7A\t31/03/2025\n"
+                "XY1234564\tAOC-4\t31/03/2024\n"
+            )
+            sample_rows = mca.parse_mca_filing_table(sample_paste)
+            _save_company_entry(
+                "U99999MH2023PTC000001",
+                "SAMPLE PACKAGING PRIVATE LIMITED [DEMO]",
+                "Maharashtra",
+                "Active",
+                sample_rows,
+                target_fys,
+                record_status="Checked",
+                notes="Sample preview row — click Clear All Tracker Data before real batch.",
+            )
+            st.rerun()
+
+    # --- Step 3: Live Results & Excel Download ---
+    summaries = st.session_state["mca_summaries"]
+    all_filings = st.session_state["mca_filings"]
+    issues = st.session_state["mca_issues"]
+
+    if summaries or issues:
+        st.divider()
+        st.subheader("3. Results & Excel Download")
+
+        aoc4_only = [f for f in all_filings if mca.AOC4_FORM_REGEX.match(f.get("Form", ""))]
+        with_aoc4 = sum(1 for r in summaries if str(r.get("AOC-4 Overall", "")).startswith("Filed"))
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Companies Saved", len(summaries))
+        m2.metric("With AOC-4 Filed", with_aoc4)
+        m3.metric("Total AOC-4 Records", len(aoc4_only))
+        m4.metric("Pending in Queue", len(queue))
+
+        excel_bytes = mca.build_mca_excel_bytes(summaries, all_filings, target_fys, pending_cins=queue)
+        st.download_button(
+            label="Download Excel Report (.xlsx) — Includes Pending Queue for Resume",
+            data=excel_bytes,
+            file_name="mca_aoc4_status_report.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+        )
+
+        tab_sum, tab_aoc4, tab_all, tab_pend = st.tabs([
+            f"Summary ({len(summaries)})",
+            f"AOC-4 Filings ({len(aoc4_only)})",
+            f"All Filings ({len(all_filings)})",
+            f"Pending ({len(queue)})",
+        ])
+        with tab_sum:
+            if summaries:
+                st.dataframe(pd.DataFrame(summaries), width="stretch", hide_index=True)
+        with tab_aoc4:
+            if aoc4_only:
+                st.dataframe(pd.DataFrame(aoc4_only), width="stretch", hide_index=True)
+            else:
+                st.write("No AOC-4 filings saved yet.")
+        with tab_all:
+            if all_filings:
+                st.dataframe(pd.DataFrame(all_filings), width="stretch", hide_index=True)
+            else:
+                st.write("No filings saved yet.")
+        with tab_pend:
+            if queue:
+                st.dataframe(pd.DataFrame([{"Pending CIN": c} for c in queue]), width="stretch", hide_index=True)
+            else:
+                st.success("All queued CINs are complete!")
+
+        if issues:
+            with st.expander(f"Input Validation Notes ({len(issues)})"):
+                st.dataframe(pd.DataFrame(issues), width="stretch", hide_index=True)
+
+
+def render_api_mode() -> None:
+    with st.sidebar:
+        st.divider()
         mode = st.radio(
-            "Mode",
-            options=["Demo Mode (Free Mock Data)", "FileSure API (Sandbox / Live)"],
+            "API Mode",
+            options=["Demo Mode (Mock Data)", "FileSure Live / Sandbox Key"],
             index=0,
-            help="Use Demo Mode to preview the app & Excel output without an API key.",
         )
         is_demo = mode.startswith("Demo")
-
         api_key = ""
         base_url = core.DEFAULT_BASE_URL
         delay_seconds = 0.3
@@ -174,219 +482,108 @@ def main() -> None:
         force_refresh = False
 
         if not is_demo:
-            default_key = _get_default_api_key()
             api_key = st.text_input(
                 "FileSure API Key",
-                value=default_key,
+                value=_get_default_api_key(),
                 type="password",
                 placeholder="fsk_test_... or fsk_live_...",
-                help="Stored only in session memory. Never committed to GitHub.",
             ).strip()
             base_url = st.text_input("Base URL", value=core.DEFAULT_BASE_URL).strip() or core.DEFAULT_BASE_URL
             delay_seconds = st.slider("Delay between calls (seconds)", 0.0, 2.0, 0.3, 0.1)
-            use_cache = st.checkbox("Cache JSON locally to avoid double billing", value=True)
-            force_refresh = st.checkbox("Force refresh (ignore cache)", value=False, disabled=not use_cache)
+            use_cache = st.checkbox("Cache JSON locally", value=True)
+            force_refresh = st.checkbox("Force refresh", value=False, disabled=not use_cache)
+        st.caption("Estimated FileSure live cost: ~₹10 + 18% GST per CIN.")
 
-            if api_key.startswith("fsk_test_"):
-                st.success("Sandbox key detected — calls are free.")
-            elif api_key.startswith("fsk_live_"):
-                st.warning("Live key detected — read calls bill ~₹5 each (+18% GST).")
-            elif api_key:
-                st.info("Custom key entered.")
-            else:
-                st.info("Enter your FileSure API key above or switch to Demo Mode.")
-
-        st.divider()
-        st.markdown(
-            "**Estimated Live Cost**\n"
-            "- Master Data: ₹5 + GST / CIN\n"
-            "- Filings List (all AOC-4 variants in 1 pass): ₹5 + GST / CIN\n"
-            "- **Total**: ~₹10 + GST per CIN"
-        )
-
-    # --- Input Section ---
-    st.subheader("1. Provide Company CINs")
-    tab_upload, tab_paste = st.tabs(["Upload CSV / Excel", "Paste CIN List"])
-
+    st.info("Optional automated mode via the paid **FileSure REST API** (for very large batches of hundreds/thousands of CINs).")
+    tab_u, tab_p = st.tabs(["Upload CSV / Excel", "Paste CIN List"])
     cins: list[str] = []
     issues: list[dict[str, str]] = []
 
-    with tab_upload:
-        uploaded = st.file_uploader(
-            "Upload a `.csv`, `.xlsx`, or `.xls` file containing CINs",
-            type=["csv", "xlsx", "xlsm", "xls"],
-        )
+    with tab_u:
+        uploaded = st.file_uploader("Upload `.csv`, `.xlsx`, or `.xls`", type=["csv", "xlsx", "xlsm", "xls"], key="api_up")
         if uploaded is not None:
-            parsed_cins, parsed_issues, headers = _read_uploaded_file(uploaded)
+            parsed_cins, parsed_issues, headers = _read_uploaded_cins(uploaded)
             if not parsed_cins and not parsed_issues and headers:
-                chosen_col = st.selectbox("Select the column containing CINs", options=headers)
-                if chosen_col:
-                    parsed_cins, parsed_issues = _read_uploaded_file_with_column(uploaded, chosen_col)
+                chosen = st.selectbox("Select CIN column", options=headers, key="api_col")
+                if chosen:
+                    parsed_cins, parsed_issues = _read_uploaded_cins_col(uploaded, chosen)
             cins, issues = parsed_cins, parsed_issues
 
-    with tab_paste:
-        default_sample = "L74110KA2013PLC096530\nU74999DL2018PTC123456\nU72900KA2020PTC999999"
+    with tab_p:
         pasted = st.text_area(
-            "Paste CINs (one per line, or comma-separated)",
-            value=default_sample if is_demo and uploaded is None else "",
-            height=130,
-            placeholder="L74110KA2013PLC096530\nU74999DL2018PTC123456",
+            "Paste CINs (one per line or comma-separated)",
+            value="L74110KA2013PLC096530\nU74999DL2018PTC123456" if is_demo and uploaded is None else "",
+            height=120,
+            key="api_paste",
         )
         if uploaded is None and pasted.strip():
             cins, issues = _parse_pasted_cins(pasted)
 
-    if cins or issues:
-        est_cost = len(cins) * (core.EST_MASTER_COST_INR + core.EST_FILINGS_COST_INR)
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Unique Valid CINs", len(cins))
-        c2.metric("Validation Notes", len(issues))
-        if is_demo or api_key.startswith("fsk_test_"):
-            c3.metric("Estimated API Cost", "Free")
-        else:
-            c3.metric("Estimated Max Cost", f"~₹{est_cost:,.2f} + GST")
-
-    # --- Action Section ---
-    st.subheader("2. Fetch AOC-4 Status")
-    is_live_key = (not is_demo) and bool(api_key) and not api_key.startswith("fsk_test_")
-    confirm_live = True
-    if is_live_key and cins:
-        est_cost = len(cins) * (core.EST_MASTER_COST_INR + core.EST_FILINGS_COST_INR)
-        confirm_live = st.checkbox(
-            f"I confirm running live API calls for {len(cins)} CIN(s) (~₹{est_cost:,.2f} + GST max).",
-            value=False,
-        )
-
-    button_label = "Generate Demo Report" if is_demo else "Fetch AOC-4 Status"
-    can_run = bool(cins) and (is_demo or (bool(api_key) and confirm_live))
-
-    if st.button(button_label, type="primary", disabled=not can_run):
+    can_run = bool(cins) and (is_demo or bool(api_key))
+    if st.button("Generate Demo Report" if is_demo else "Fetch via FileSure API", type="primary", disabled=not can_run):
         summaries: list[dict[str, Any]] = []
         history: list[dict[str, Any]] = []
         run_issues = list(issues)
-
-        progress = st.progress(0, text="Starting...")
-        status_box = st.empty()
-
+        prog = st.progress(0)
         if is_demo:
             for idx, cin in enumerate(cins, start=1):
-                status_box.info(f"[{idx}/{len(cins)}] Building demo data for `{cin}`...")
                 master, filings = core.build_demo_response(cin, idx - 1)
-                summary, aoc4_rows = core.normalize_company(cin, master, filings)
-                summaries.append(summary)
-                history.extend(aoc4_rows)
-                progress.progress(idx / len(cins), text=f"Processed {idx}/{len(cins)}")
+                s, h = core.normalize_company(cin, master, filings)
+                summaries.append(s)
+                history.extend(h)
+                prog.progress(idx / len(cins))
         else:
             cache_dir = Path(__file__).resolve().parent / "cache" if use_cache else None
-            client = core.FileSureClient(
-                api_key=api_key,
-                base_url=base_url,
-                cache_dir=cache_dir,
-                refresh=force_refresh,
-                delay_seconds=delay_seconds,
-            )
-            auth_failed = False
+            client = core.FileSureClient(api_key=api_key, base_url=base_url, cache_dir=cache_dir, refresh=force_refresh, delay_seconds=delay_seconds)
             for idx, cin in enumerate(cins, start=1):
-                status_box.info(f"[{idx}/{len(cins)}] Fetching `{cin}` from FileSure...")
                 try:
                     master = client.get_company_master(cin)
                     all_filings = client.get_all_filings(cin)
-                    summary, aoc4_rows = core.normalize_company(cin, master, all_filings)
-                    summaries.append(summary)
-                    history.extend(aoc4_rows)
-                except PermissionError as exc:
-                    st.error(str(exc))
-                    auth_failed = True
-                    break
+                    s, h = core.normalize_company(cin, master, all_filings)
+                    summaries.append(s)
+                    history.extend(h)
                 except Exception as exc:
-                    summaries.append({
-                        "CIN": cin,
-                        "Fetch Status": "ERROR",
-                        "Error": str(exc),
-                        "Total AOC-4 Filings": 0,
-                        "Total All Filings Indexed": 0,
-                    })
-                    run_issues.append({
-                        "Row": "-",
-                        "Input Value": cin,
-                        "Issue Type": "API Error",
-                        "Details": str(exc),
-                    })
-                progress.progress(idx / len(cins), text=f"Processed {idx}/{len(cins)}")
+                    summaries.append({"CIN": cin, "Fetch Status": "ERROR", "Error": str(exc), "Total AOC-4 Filings": 0})
+                    run_issues.append({"Row": "-", "Input Value": cin, "Issue Type": "API Error", "Details": str(exc)})
+                prog.progress(idx / len(cins))
 
-            if auth_failed:
-                status_box.empty()
-                return
-
-        status_box.success(f"Done! Processed {len(summaries)} CIN(s) and found {len(history)} AOC-4 filing(s).")
-        excel_bytes = _build_excel_bytes(summaries, history, run_issues, demo=is_demo)
-        st.session_state["last_result"] = {
+        st.session_state["api_result"] = {
             "summaries": summaries,
             "history": history,
             "issues": run_issues,
-            "excel_bytes": excel_bytes,
+            "bytes": _build_api_excel_bytes(summaries, history, run_issues, demo=is_demo),
             "demo": is_demo,
         }
 
-    # --- Results Section ---
-    result = st.session_state.get("last_result")
-    if result:
-        st.divider()
-        st.subheader("3. Results & Download")
-        if result["demo"]:
-            st.info("Showing **DEMO** mock data. Switch to **FileSure API** in the sidebar with your API key for live MCA records.")
-
-        summaries = result["summaries"]
-        history = result["history"]
-        run_issues = result["issues"]
-
-        ok_count = sum(1 for r in summaries if r.get("Fetch Status") == "OK")
-        with_aoc4 = sum(1 for r in summaries if (r.get("Total AOC-4 Filings") or 0) > 0)
-        err_count = sum(1 for r in summaries if r.get("Fetch Status") != "OK")
-
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Companies Processed", len(summaries))
-        m2.metric("With AOC-4 Filings", with_aoc4)
-        m3.metric("Total AOC-4 Records", len(history))
-        m4.metric("API Errors", err_count)
-
-        filename = "demo_aoc4_report.xlsx" if result["demo"] else "aoc4_report.xlsx"
+    res = st.session_state.get("api_result")
+    if res:
         st.download_button(
-            label="Download Excel Report (.xlsx)",
-            data=result["excel_bytes"],
-            file_name=filename,
+            "Download API Excel Report (.xlsx)",
+            data=res["bytes"],
+            file_name="demo_api_report.xlsx" if res["demo"] else "api_aoc4_report.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             type="primary",
         )
+        st.dataframe(pd.DataFrame(res["summaries"]), width="stretch", hide_index=True)
 
-        res_sum, res_hist, res_err = st.tabs([
-            f"Summary ({len(summaries)})",
-            f"AOC-4 History ({len(history)})",
-            f"Validation & Errors ({len(run_issues)})",
-        ])
 
-        with res_sum:
-            if summaries:
-                st.dataframe(pd.DataFrame(summaries), width="stretch", hide_index=True)
-            else:
-                st.write("No summary records.")
+def main() -> None:
+    st.title("MCA AOC-4 Filing Status Tracker")
+    with st.sidebar:
+        st.header("Workflow")
+        workflow = st.radio(
+            "Choose Mode",
+            options=[
+                "Free MCA V3 Tracker (Recommended)",
+                "Paid API Mode (FileSure)",
+            ],
+            index=0,
+        )
 
-        with res_hist:
-            if history:
-                hist_df = pd.DataFrame(history).drop(columns=["_sort_dt"], errors="ignore")
-                search = st.text_input("Filter history by CIN, Company Name, Form Type, or FY", key="hist_filter")
-                if search.strip():
-                    q = search.strip().lower()
-                    mask = hist_df.apply(lambda row: q in " ".join(row.astype(str)).lower(), axis=1)
-                    hist_df = hist_df[mask]
-                st.dataframe(hist_df, width="stretch", hide_index=True)
-            else:
-                st.write("No AOC-4 filings found.")
-
-        with res_err:
-            if run_issues:
-                st.dataframe(pd.DataFrame(run_issues), width="stretch", hide_index=True)
-            else:
-                st.success("No validation issues or API errors.")
+    if workflow.startswith("Free"):
+        render_free_mca_tracker()
+    else:
+        render_api_mode()
 
 
 if __name__ == "__main__":

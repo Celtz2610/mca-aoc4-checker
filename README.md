@@ -1,8 +1,21 @@
-# MCA AOC-4 Filing Status Checker (Licensed API)
+# MCA AOC-4 Filing Status Tracker
 
-A ready-to-use Python script that takes a **CSV or Excel list of Indian CINs**, fetches **Company Master Data** and **full AOC-4 filing history** via the licensed **FileSure REST API**, and exports a formatted **Excel (`.xlsx`)** report.
+A Streamlit web app (plus optional CLI) to track **Form AOC-4** (and MGT-7/7A) filing status from the Indian Ministry of Corporate Affairs (MCA V3) and export a color-coded **Excel (`.xlsx`)** report.
 
-## Why FileSure Is Recommended for This Task
+## Two Modes Built In
+
+### 1. Free MCA V3 Tracker (₹0 cost — Recommended!)
+Works side-by-side with your own normal (non-CA) MCA V3 login:
+1. Upload a CSV/Excel list of CINs (or paste them) to build your queue.
+2. Click the copy icon on the current CIN and open **MCA Check Annual Filing Status V3** (`mca.gov.in`).
+3. Search the CIN, click the company row, and complete the **Enter Captcha** prompt yourself on MCA.
+4. Select and copy the results table from MCA V3 → paste it into the app → click **Parse & Save Filing Status**.
+   - Automatically parses `SRN`, `EformName` (`AOC-4`, `AOC-4 XBRL`, `AOC-4 CFS`, `AOC-4 NBFC`, `MGT-7`, `MGT-7A`, `ADT-1`, etc.), and `Financial Year End Date`.
+   - Builds **FY-by-FY columns** (`AOC-4 FY 2023-24`, `FY 2024-25`, `FY 2025-26`, etc.) with green/orange Excel formatting.
+   - **Resume anytime:** every downloaded `.xlsx` report includes a `Pending Queue` sheet — re-upload it tomorrow to pick up right where you left off!
+
+### 2. Optional Paid API Mode (FileSure)
+For huge bulk batches (hundreds/thousands of CINs) where you prefer automated pay-per-call lookups.
 
 | Provider | Master Data (Latest BS Date) | Year-by-Year AOC-4 History | Public Pricing | Free Sandbox |
 | --- | --- | --- | --- | --- |
