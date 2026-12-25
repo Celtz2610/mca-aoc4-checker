@@ -2,9 +2,23 @@
 
 A Streamlit web app (plus optional CLI) to track **Form AOC-4** (and MGT-7/7A) filing status from the Indian Ministry of Corporate Affairs (MCA V3) and export a color-coded **Excel (`.xlsx`)** report.
 
-## Two Modes Built In
+## Three Ways to Use This Project
 
-### 1. Free MCA V3 Tracker (₹0 cost — Recommended!)
+### 1. Desktop Auto-Helper — Zero Copy-Paste, ₹0 Cost (Best for 10–200 Companies!)
+Double-click **`Run_MCA_Auto_Helper.bat`** (Windows) or run:
+```powershell
+pip install playwright
+playwright install chromium
+python mca_auto_helper.py
+```
+1. Pick your Excel/CSV company list (automatically supports **`ROC Status Master`** sheets with merged title banners and **both CIN and blank-CIN Company Name lookups**; skips any password/credential sheet).
+2. A visible Chrome window opens — **log in to MCA V3 once** personally.
+3. For every company automatically: the script **types the CIN/Name → clicks Search → clicks the matching row** (and saves the discovered CIN if it was blank!).
+4. **You only type the CAPTCHA & click Submit.**
+5. The moment the filing table loads, it **reads every SRN / Form / FY End Date automatically, saves straight into `mca_aoc4_results.xlsx`, clicks Back, and moves to the next company!**
+   - Stop anytime with `Ctrl+C` and re-run later — it automatically resumes where you left off.
+
+### 2. Free MCA V3 Guided Tracker (Streamlit Web App — ₹0 Cost)
 Works side-by-side with your own normal (non-CA) MCA V3 login:
 1. Upload a CSV/Excel list of CINs (or paste them) to build your queue.
 2. Click the copy icon on the current CIN and open **MCA Check Annual Filing Status V3** (`mca.gov.in`).
